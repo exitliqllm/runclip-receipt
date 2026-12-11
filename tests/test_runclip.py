@@ -81,6 +81,44 @@ class CliTests(unittest.TestCase):
         self.assertFalse(receipt["streams"]["stdout"]["eof"])
         self.assertEqual((self.output / "stdout.bin").read_bytes(), b"parent")
 
+    def test_descendant_finishes_both_streams_after_direct_child_exits(self):
+        # Reparenting, rather than a guessed sleep, orders the final writes
+        # after the direct child's exit. Both inherited pipes stay open until then.
+        program = """
+import os
+import time
+parent = os.getpid()
+if os.fork():
+    os.write(1, b'out:')
+    os.write(2, b'err:')
+    os._exit(0)
+deadline = time.monotonic() + 2
+while os.getppid() == parent and time.monotonic() < deadline:
+    time.sleep(0.001)
+if os.getppid() == parent:
+    os._exit(1)
+os.write(1, bytes(range(256)))
+os.write(2, b'\\x00\\xff')
+os._exit(0)
+"""
+        result = self.run_python(program, "--limit", "7", "--drain", "3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = self.receipt()
+        self.assertEqual(receipt["status"], "exited")
+        self.assertEqual(receipt["returncode"], 0)
+        self.assertTrue(receipt["complete"])
+        for stream, expected, file_data, head, tail in (
+            ("stdout", b"out:" + bytes(range(256)), b"out:\xfd\xfe\xff", 4, 3),
+            ("stderr", b"err:\x00\xff", b"err:\x00\xff", 4, 2),
+        ):
+            with self.subTest(stream=stream):
+                self.assertEqual(receipt["streams"][stream], {
+                    "file": stream + ".bin", "eof": True,
+                    "observed_bytes": len(expected), "head_bytes": head,
+                    "tail_bytes": tail, "omitted_bytes": len(expected) - len(file_data),
+                })
+                self.assertEqual((self.output / (stream + ".bin")).read_bytes(), file_data)
+
     def test_signal_exit_is_distinct_from_timeout(self):
         result = self.run_python("import os, signal; os.kill(os.getpid(), signal.SIGTERM)")
         self.assertEqual(result.returncode, 128 + signal.SIGTERM, result.stderr)
